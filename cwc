@@ -1,0 +1,512 @@
+import React, { useState, useRef, useMemo } from "react";
+import { Activity, Trash2, Plus, Save, Download, Info, GripVertical, Droplets, Wind, Maximize, Waves } from "lucide-react";
+
+// Custom SVG Chart Component
+const SimpleLineChart = ({ data, xKey, yKey }) => {
+  if (!data || data.length === 0) return <div className="h-full flex items-center justify-center text-gray-400">No data to chart</div>;
+
+  const padding = 20;
+  const width = 600;
+  const height = 300;
+
+  const xValues = data.map(d => Number(d[xKey]) || 0);
+  const yValues = data.map(d => Number(d[yKey]) || 0);
+
+  const minX = Math.min(...xValues);
+  const maxX = Math.max(...xValues);
+  const minY = Math.min(...yValues);
+  const maxY = Math.max(...yValues);
+
+  const getX = (val) => padding + ((val - minX) / (maxX - minX || 1)) * (width - 2 * padding);
+  const getY = (val) => height - padding - ((val - minY) / (maxY - minY || 1)) * (height - 2 * padding);
+
+  const points = data.map((d, i) => `${getX(xValues[i])},${getY(yValues[i])}`).join(" ");
+
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-full bg-white border rounded">
+      <line x1={padding} y1={height - padding} x2={width - padding} y2={height - padding} stroke="#e5e7eb" strokeWidth="2" />
+      <line x1={padding} y1={padding} x2={padding} y2={height - padding} stroke="#e5e7eb" strokeWidth="2" />
+      <polyline points={points} fill="none" stroke="#4f46e5" strokeWidth="2" />
+      {data.map((d, i) => (
+        <circle key={i} cx={getX(xValues[i])} cy={getY(yValues[i])} r="3" fill="#4f46e5" />
+      ))}
+      <text x={width/2} y={height-5} textAnchor="middle" fontSize="12" fill="#6b7280">RD (Distance)</text>
+      <text x={10} y={height/2} transform={`rotate(-90, 10, ${height/2})`} textAnchor="middle" fontSize="12" fill="#6b7280">Discharge (Q)</text>
+    </svg>
+  );
+};
+
+export default function App() {
+  const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [mslStart, setMslStart] = useState(0.0);
+  const [mslEnd, setMslEnd] = useState(0.0);
+  const [interval, setInterval] = useState(0.5);
+  const [slopeS, setSlopeS] = useState(0.001);
+  const [rdStart, setRdStart] = useState(108);
+  const [rdEnd, setRdEnd] = useState(132);
+  const [rows, setRows] = useState([]);
+  
+  const dragIndex = useRef(null);
+  const dragOverIndex = useRef(null);
+
+  const mslMean = ((Number(mslStart) + Number(mslEnd)) / 2).toFixed(3);
+
+  function id() { return Math.random().toString(36).slice(2,9); }
+
+  function generateRowsButton() {
+    const a = parseFloat(rdStart);
+    const b = parseFloat(rdEnd);
+    const step = parseFloat(interval);
+    if (isNaN(a) || isNaN(b) || isNaN(step) || a >= b) {
+      alert('Invalid RD start/end/interval');
+      return;
+    }
+    const list = [];
+    for (let r = a; r <= b + 1e-9; r = Math.round((r + step) * 1000) / 1000) {
+      list.push({ id: id(), rd: r.toFixed(3), obsDepth: r===a? 'W/E @ L/B' : (Math.abs(r-b) < 1e-9? 'W/E @ R/B' : '-'), revolutions: '' });
+      if (r + step > b) break;
+    }
+    setRows(list);
+  }
+
+  function updateRow(rowId, field, rawValue){
+    setRows(prev => prev.map(r => {
+      if (r.id !== rowId) return r;
+      return { ...r, [field]: rawValue };
+    }));
+  }
+
+  function insertRowAt(index, currentRd){
+    const p = parseFloat(currentRd);
+    const nextRdVal = isNaN(p) ? 0 : (p + Number(interval)).toFixed(3);
+    
+    const newRow = { id: id(), rd: nextRdVal, obsDepth: '-', revolutions: '' };
+    setRows(prev => {
+      const copy = [...prev];
+      copy.splice(index,0,newRow);
+      return copy;
+    });
+  }
+
+  function removeRow(rowId){ setRows(prev => prev.filter(r=>r.id !== rowId)); }
+
+  function norm(v){ return String(v||'').trim().toLowerCase(); }
+  function isNoDepth(v){ const s=norm(v); return s===''||s==='-'||s==='w/e a'||s==='w/e b'||s==='w/e @ l/b'||s==='w/e @ r/b'; }
+
+  function computeDerived(list){
+    if (!Array.isArray(list) || list.length===0) return [];
+    const wea = list.findIndex(r=>norm(r.obsDepth)==='w/e a');
+    const web = list.findIndex(r=>norm(r.obsDepth)==='w/e b');
+
+    return list.map((cur,i)=>{
+      const prev = i>0? list[i-1] : null;
+      const obsToken = norm(cur.obsDepth);
+      const betweenDry = wea!==-1 && web!==-1 && wea<web && i>wea && i<web;
+      if (betweenDry || obsToken==='w/e a' || obsToken==='w/e b') {
+        return { ...cur, dd:'-', wetCorr:'-', area:'-', v:'-', qSeg:'-', width:'-', _noCalc:true };
+      }
+      
+      // Depth Values
+      const obs = isNoDepth(cur.obsDepth)? NaN : Number(cur.obsDepth);
+      const prevObs = prev && !isNoDepth(prev.obsDepth)? Number(prev.obsDepth) : NaN;
+      
+      // RD Values
+      const curRdNum = parseFloat(cur.rd);
+      const prevRdNum = prev ? parseFloat(prev.rd) : NaN;
+
+      // 1. Width Calculation (Delta RD)
+      let width = NaN;
+      if (!isNaN(curRdNum) && !isNaN(prevRdNum)) {
+        width = Math.abs(curRdNum - prevRdNum);
+      }
+
+      // 2. D/D Calculation (Delta Depth)
+      // Formula: |Depth current - Depth previous|
+      let dd = NaN;
+      if (i === 0) {
+          // For the first row, D/D is just the current depth as there is no previous
+          if (!isNaN(obs)) dd = obs;
+      } else {
+          if (!isNaN(obs) && !isNaN(prevObs)) {
+              // Normal case: both depths exist
+              dd = Math.abs(obs - prevObs);
+          } else if (!isNaN(obs) && isNaN(prevObs)) {
+              // Case: Current depth exists, but previous was NaN (e.g. "W/E @ L/B")
+              // Use current depth as D/D
+              dd = obs;
+          }
+      }
+
+      // 3. Wet Correction Calculation
+      // Formula: sqrt(width^2 + (D/D)^2) - width
+      let wetCorr = NaN;
+      if (!isNaN(width) && !isNaN(dd)) {
+          wetCorr = Math.sqrt(width*width + dd*dd) - width;
+      }
+
+      // 4. Area Calculation
+      // Formula: Width * Current Depth
+      let area = NaN;
+      if (!isNaN(width) && !isNaN(obs)) {
+        area = width * obs;
+      }
+
+      let v = NaN;
+      if (cur.revolutions !== '' && !isNaN(Number(cur.revolutions))){
+        const rv = Number(cur.revolutions)/40;
+        v = rv <= 1.6516 ? -0.0121 + 0.6986*rv : -0.0364 + 0.712*rv;
+      }
+      
+      const qSeg = (!isNaN(v) && !isNaN(area)) ? v*area : NaN;
+
+      return {
+        ...cur,
+        width: isNaN(width) ? '-' : Number(width.toFixed(3)),
+        dd: isNaN(dd) ? '-' : Number(dd.toFixed(3)),
+        wetCorr: isNaN(wetCorr)? '-' : Number(wetCorr.toFixed(3)), // Changed to 3 decimals
+        area: isNaN(area)? '-' : Number(area.toFixed(3)),       // Changed to 3 decimals
+        v: isNaN(v)? '-' : Number(v.toFixed(3)),             // Changed to 3 decimals
+        qSeg: isNaN(qSeg)? '-' : Number(qSeg.toFixed(3)),       // Changed to 3 decimals
+        _noCalc: isNaN(area)
+      };
+    });
+  }
+
+  const derived = computeDerived(rows);
+
+  const summary = useMemo(()=>{
+    if (!Array.isArray(derived) || derived.length===0) return { topWidth:0, P:0, A:0, Q:0, Vmean:0, Rh:0, C:0, N:0, maxV: 0, hydDepth: 0, sumWet: 0 };
+    const numeric = derived.filter(r=>!r._noCalc);
+    
+    const sumArea = numeric.reduce((s,r)=> s + (typeof r.area==='number'? r.area:0), 0);
+    const sumQ = numeric.reduce((s,r)=> s + (typeof r.qSeg==='number'? r.qSeg:0), 0);
+    const sumWet = numeric.reduce((s,r)=> s + (typeof r.wetCorr==='number'? r.wetCorr:0), 0);
+    
+    const velocities = numeric.map(r => typeof r.v === 'number' ? r.v : 0);
+    const maxV = velocities.length > 0 ? Math.max(...velocities) : 0;
+
+    const weaRow = derived.find(r=>norm(r.obsDepth)==='w/e a');
+    const webRow = derived.find(r=>norm(r.obsDepth)==='w/e b');
+    const lbRow = derived.find(r=>norm(r.obsDepth)==='w/e @ l/b') || derived[0];
+    const rbRow = derived.find(r=>norm(r.obsDepth)==='w/e @ r/b') || derived[derived.length-1];
+    
+    const lbRd = lbRow ? parseFloat(lbRow.rd) : 0;
+    const rbRd = rbRow ? parseFloat(rbRow.rd) : 0;
+    const weaRd = weaRow ? parseFloat(weaRow.rd) : 0;
+    const webRd = webRow ? parseFloat(webRow.rd) : 0;
+
+    const correction = (weaRow && webRow) ? (webRd - weaRd) : 0;
+    const topWidth = (rbRd - lbRd) - correction;
+    
+    const P = topWidth + sumWet;
+    const A = sumArea;
+    const Q = sumQ;
+    const Vmean = A !== 0 ? Q / A : 0;
+    const Rh = P !== 0 ? A / P : 0;
+    const hydDepth = topWidth !== 0 ? A / topWidth : 0;
+    
+    const C = Rh>0 && slopeS>0 ? Vmean / Math.sqrt(Rh * slopeS) : 0;
+    const N = C>0 ? Math.pow(Rh, 1/6) / C : 0;
+    
+    return { topWidth, P, A, Q, Vmean, Rh, C, N, maxV, hydDepth, sumWet };
+  }, [derived, slopeS]);
+
+  const chartData = derived.map(d=> ({ rd: d.rd, qSeg: typeof d.qSeg==='number' ? d.qSeg : 0, v: typeof d.v==='number'? d.v:0 }));
+
+  function exportCSV(){
+    const hdr = ["rd","obsDepth","width","d/d","wetCorr","area","revolutions","v","qSeg"].join(',') + '\n';
+    const lines = derived.map(r => [r.rd, r.obsDepth, r.width, r.dd, r.wetCorr, r.area, r.revolutions, r.v, r.qSeg].join(','));
+    const blob = new Blob([hdr + lines.join('\n')], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `discharge_${date}.csv`; a.click(); URL.revokeObjectURL(url);
+  }
+
+  function saveLocal(){
+    const payload = { meta: { date, mslStart, mslEnd, interval, slopeS, rdStart, rdEnd }, rows: derived, summary };
+    const blob = new Blob([JSON.stringify(payload, null,2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = `discharge_${date}.json`; a.click(); URL.revokeObjectURL(url);
+    const saves = JSON.parse(localStorage.getItem('discharge_saves')||'[]'); saves.push({ id: id(), name: `discharge_${date}`, created: new Date().toISOString(), payload }); localStorage.setItem('discharge_saves', JSON.stringify(saves));
+  }
+
+  function onDragStart(e, index){ 
+    dragIndex.current = index; 
+    e.dataTransfer.effectAllowed = "move";
+  }
+  
+  function onDragEnter(e, index){
+    dragOverIndex.current = index;
+  }
+
+  function onDragEnd(){
+    const from = dragIndex.current;
+    const to = dragOverIndex.current;
+    
+    if (from !== null && to !== null && from !== to) {
+        setRows(prev => {
+            const copy = [...prev];
+            const [item] = copy.splice(from, 1);
+            copy.splice(to, 0, item);
+            return copy;
+        });
+    }
+    dragIndex.current = null;
+    dragOverIndex.current = null;
+  }
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-white to-cyan-50 p-4 md:p-6 font-sans text-slate-800">
+      <header className="max-w-7xl mx-auto mb-6 flex flex-col md:flex-row items-center gap-4 bg-white p-4 rounded-2xl shadow-sm border border-indigo-100">
+        <div className="w-14 h-14 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-600">
+            <Activity size={28} />
+        </div>
+        <div className="text-center md:text-left">
+          <h1 className="text-2xl md:text-3xl font-extrabold text-indigo-700">Discharge Calculator</h1>
+          <p className="text-xs md:text-sm text-indigo-500 font-medium tracking-wide">HERO EDITION • CIVIL ENGINEERING UTILITY</p>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <section className="xl:col-span-2 flex flex-col gap-6">
+            
+          {/* INPUTS */}
+          <div className="bg-white p-5 rounded-2xl shadow-sm border border-indigo-100">
+             <h2 className="text-sm font-bold text-indigo-900 uppercase mb-4 border-b pb-2">Parameters</h2>
+             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">Date</label>
+                    <input value={date} onChange={e=>setDate(e.target.value)} type="date" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm focus:ring-2 focus:ring-indigo-500 outline-none" />
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">Start MSL</label>
+                    <input value={mslStart} onChange={e=>setMslStart(e.target.value)} type="number" step="0.01" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm outline-none focus:border-indigo-400" />
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">End MSL</label>
+                    <input value={mslEnd} onChange={e=>setMslEnd(e.target.value)} type="number" step="0.01" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm outline-none focus:border-indigo-400" />
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">Mean MSL</label>
+                    <div className="w-full bg-indigo-50 border border-indigo-100 text-indigo-700 font-bold rounded px-2 py-1.5 text-sm">{mslMean}</div>
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">Start RD</label>
+                    <input value={rdStart} onChange={e=>setRdStart(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm outline-none focus:border-indigo-400" />
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">End RD</label>
+                    <input value={rdEnd} onChange={e=>setRdEnd(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm outline-none focus:border-indigo-400" />
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">Interval</label>
+                    <select value={interval} onChange={e=>setInterval(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm outline-none focus:border-indigo-400">
+                        <option value={0.25}>0.25</option>
+                        <option value={0.5}>0.5</option>
+                        <option value={1}>1.0</option>
+                        <option value={1.5}>1.5</option>
+                        <option value={2}>2.0</option>
+                    </select>
+                </div>
+                <div>
+                    <label className="block text-xs font-bold text-indigo-500 mb-1">Slope (S)</label>
+                    <input value={slopeS} onChange={e=>setSlopeS(Number(e.target.value))} type="number" step="0.0001" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm outline-none focus:border-indigo-400" />
+                </div>
+             </div>
+             <div className="flex gap-3 mt-4">
+                <button className="bg-indigo-600 hover:bg-indigo-700 transition text-white px-4 py-2 rounded-lg text-sm font-medium flex items-center gap-2 shadow-md shadow-indigo-200" onClick={generateRowsButton}>
+                    <Plus size={16} /> Generate Table
+                </button>
+                <button className="bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 px-4 py-2 rounded-lg text-sm font-medium flex items-center gap-2" onClick={()=>setRows([])}>
+                    <Trash2 size={16} /> Clear
+                </button>
+             </div>
+          </div>
+
+          {/* TABLE */}
+          <div className="bg-white rounded-2xl shadow-sm border border-indigo-100 overflow-hidden flex-1 min-h-[400px]">
+             <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                <thead className="bg-indigo-50 text-indigo-700 font-bold uppercase text-xs">
+                    <tr>
+                    <th className="px-2 py-3 w-10"></th>
+                    <th className="px-3 py-3">#</th>
+                    <th className="px-3 py-3">R.D</th>
+                    <th className="px-3 py-3 w-24">Depth</th>
+                    <th className="px-3 py-3 text-slate-400">Width</th>
+                    <th className="px-3 py-3 text-slate-400">D/D</th>
+                    <th className="px-3 py-3 text-slate-400">Wet Corr</th>
+                    <th className="px-3 py-3">Seg Area</th>
+                    <th className="px-3 py-3 w-20">Revs</th>
+                    <th className="px-3 py-3">V (m/s)</th>
+                    <th className="px-3 py-3">Q (Seg)</th>
+                    <th className="px-3 py-3 text-center">Act</th>
+                    </tr>
+                </thead>
+                <tbody className="divide-y divide-indigo-50">
+                    {derived.length === 0 && (
+                        <tr>
+                            <td colSpan="12" className="p-8 text-center text-slate-400 italic">
+                                No data generated. Click "Generate Table" to start.
+                            </td>
+                        </tr>
+                    )}
+                    {derived.map((r,idx)=> (
+                    <tr 
+                        key={r.id} 
+                        className="hover:bg-indigo-50/50 group transition-colors duration-150"
+                        draggable
+                        onDragStart={(e)=>onDragStart(e, idx)}
+                        onDragEnter={(e)=>onDragEnter(e, idx)}
+                        onDragEnd={onDragEnd}
+                        onDragOver={(e)=>e.preventDefault()}
+                    >
+                        <td className="px-2 py-2 cursor-move text-slate-300 hover:text-indigo-500"><GripVertical size={16}/></td>
+                        <td className="px-3 py-2 text-slate-400 font-mono text-xs">{idx+1}</td>
+                        <td className="px-3 py-2">
+                        <input className="w-16 bg-transparent border-b border-transparent focus:border-indigo-400 focus:bg-white outline-none transition font-semibold text-slate-700" 
+                            value={r.rd} 
+                            onChange={e=>updateRow(r.id,'rd', e.target.value)} 
+                        />
+                        </td>
+                        <td className="px-3 py-2">
+                        <input className="w-full bg-transparent border-b border-transparent focus:border-indigo-400 focus:bg-white outline-none transition font-medium text-indigo-900" 
+                            value={r.obsDepth} 
+                            placeholder="-"
+                            onChange={e=>updateRow(r.id,'obsDepth', e.target.value)} 
+                        />
+                        </td>
+                        <td className="px-3 py-2 text-slate-400 text-xs">{r.width}</td>
+                        <td className="px-3 py-2 text-slate-400 text-xs">{r.dd}</td>
+                        <td className="px-3 py-2 text-slate-400 text-xs">{r.wetCorr}</td>
+                        <td className="px-3 py-2 text-slate-600 font-medium">{r.area}</td>
+                        <td className="px-3 py-2">
+                            <input className="w-16 bg-transparent border-b border-transparent focus:border-indigo-400 focus:bg-white outline-none transition" 
+                                value={r.revolutions} 
+                                placeholder="0"
+                                onChange={e=>updateRow(r.id,'revolutions', e.target.value)} 
+                            />
+                        </td>
+                        <td className="px-3 py-2 font-mono text-xs">{r.v}</td>
+                        <td className="px-3 py-2 font-bold text-indigo-600">{r.qSeg}</td>
+                        <td className="px-3 py-2">
+                        <div className="flex gap-1 justify-center opacity-0 group-hover:opacity-100 transition">
+                            <button className="p-1 hover:bg-indigo-100 rounded text-indigo-600" title="Insert Below" onClick={()=>insertRowAt(idx+1, r.rd)}><Plus size={14}/></button>
+                            <button className="p-1 hover:bg-red-100 rounded text-red-600" title="Delete" onClick={()=>removeRow(r.id)}><Trash2 size={14}/></button>
+                        </div>
+                        </td>
+                    </tr>
+                    ))}
+                </tbody>
+                </table>
+             </div>
+          </div>
+        </section>
+
+        <aside className="flex flex-col gap-6">
+            
+            {/* SUMMARY CARDS */}
+            <div className="bg-white p-5 rounded-2xl shadow-sm border border-indigo-100">
+                <h3 className="text-sm font-bold text-indigo-900 uppercase mb-4 border-b pb-2 flex items-center gap-2">
+                    <Info size={16}/> Results
+                </h3>
+                <div className="space-y-3">
+                    
+                    {/* 1. Top Width */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Top Width</div>
+                        <div className="font-bold text-slate-700">{Number(summary.topWidth).toFixed(3)}</div>
+                    </div>
+
+                    {/* 2. Total Wet Correction */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Total Wet Corr.</div>
+                        <div className="font-bold text-slate-700">{Number(summary.sumWet).toFixed(3)}</div>
+                    </div>
+
+                    {/* 3. Wetted Perimeter */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Wetted Perimeter</div>
+                        <div className="font-bold text-slate-700">{Number(summary.P).toFixed(3)}</div>
+                    </div>
+
+                    {/* 4. Total Area */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Total Area</div>
+                        <div className="font-bold text-slate-700">{Number(summary.A).toFixed(3)}</div>
+                    </div>
+
+                    {/* 5. Total Discharge */}
+                    <div className="p-3 bg-indigo-50 rounded flex justify-between items-center border border-indigo-100">
+                        <div className="text-xs font-bold text-indigo-500 uppercase tracking-wider">Total Discharge (Q)</div>
+                        <div className="text-lg font-extrabold text-indigo-700">{Number(summary.Q).toFixed(3)}</div>
+                    </div>
+
+                    {/* 6. Max Point Velocity */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Max Point Vel</div>
+                        <div className="font-bold text-slate-700">{Number(summary.maxV).toFixed(3)}</div>
+                    </div>
+
+                    {/* 7. Hyd Radius */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Hyd. Radius (R)</div>
+                        <div className="font-bold text-slate-700">{Number(summary.Rh).toFixed(3)}</div>
+                    </div>
+
+                    {/* 8. Hyd Depth */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Hyd. Depth (D)</div>
+                        <div className="font-bold text-slate-700">{Number(summary.hydDepth).toFixed(3)}</div>
+                    </div>
+
+                    {/* 9. Mean Velocity */}
+                    <div className="p-2 bg-slate-50 rounded flex justify-between items-center">
+                        <div className="text-xs text-slate-500 uppercase tracking-wider">Mean Velocity</div>
+                        <div className="font-bold text-slate-700">{Number(summary.Vmean).toFixed(3)}</div>
+                    </div>
+
+                    {/* 10. Chezy's C */}
+                    <div className="p-2 bg-emerald-50 border border-emerald-100 rounded flex justify-between items-center">
+                        <div className="text-xs text-emerald-600 uppercase tracking-wider font-bold">Chezy's C</div>
+                        <div className="font-bold text-emerald-800">{Number(summary.C).toFixed(3)}</div>
+                    </div>
+
+                    {/* 11. Manning's N */}
+                    <div className="p-2 bg-sky-50 border border-sky-100 rounded flex justify-between items-center">
+                        <div className="text-xs text-sky-600 uppercase tracking-wider font-bold">Manning's N</div>
+                        <div className="font-bold text-sky-800">{Number(summary.N).toFixed(6)}</div>
+                    </div>
+
+                </div>
+            </div>
+
+            {/* CHART */}
+            <div className="bg-white p-5 rounded-2xl shadow-sm border border-indigo-100 flex-1 min-h-[200px]">
+                <h3 className="text-sm font-bold text-indigo-900 uppercase mb-4 border-b pb-2">Discharge Profile</h3>
+                <div className="w-full h-48">
+                    <SimpleLineChart data={chartData} xKey="rd" yKey="qSeg" />
+                </div>
+            </div>
+
+            {/* ACTIONS */}
+            <div className="bg-indigo-900 p-5 rounded-2xl shadow-lg text-white">
+                 <h3 className="text-sm font-bold text-indigo-200 uppercase mb-4">Actions</h3>
+                 <div className="grid grid-cols-2 gap-3">
+                    <button onClick={()=>exportCSV()} className="bg-indigo-700 hover:bg-indigo-600 p-3 rounded-lg text-center flex flex-col items-center gap-1 transition">
+                        <Download size={20} />
+                        <span className="text-xs font-medium">Export CSV</span>
+                    </button>
+                    <button onClick={()=>saveLocal()} className="bg-indigo-700 hover:bg-indigo-600 p-3 rounded-lg text-center flex flex-col items-center gap-1 transition">
+                        <Save size={20} />
+                        <span className="text-xs font-medium">Save JSON</span>
+                    </button>
+                 </div>
+            </div>
+        </aside>
+      </main>
+
+      <footer className="max-w-7xl mx-auto mt-8 text-center text-xs text-indigo-300 font-medium">
+        <p>ABDULRAHIMAN CHOUDHARI • 7338546540 • ABDULRAHIMANKC123@GMAIL.COM</p>
+        <p className="mt-1 opacity-60">Built with React</p>
+      </footer>
+    </div>
+  );
+}
